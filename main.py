@@ -17,7 +17,7 @@ import ollama
 from fastapi import FastAPI
 from pydantic import BaseModel
 
-from data_loader import embed_texts_ollama
+from data_loader import embed_query_ollama
 from vector_databse import QdrantStorage
 from custom_types import RAGQueryResult
 
@@ -27,7 +27,9 @@ LLM_MODEL = "granite4.1:3b"
 SYSTEM_PROMPT = (
     "You answer questions based on the provided context. "
     "If you don't know the answer, say you don't know. "
-    "Always use the provided context to answer."
+    "Always use the provided context to answer. "
+    "Each context chunk starts with a [SECTION | Page X] header; cite the "
+    "section and manual page for any instruction you give."
 )
 
 app = FastAPI(title="RAG Propellers")
@@ -70,8 +72,9 @@ def health() -> dict:
 
 @app.post("/ask", response_model=RAGQueryResult)
 def ask(req: AskRequest) -> RAGQueryResult:
-    # 1. Embed the question and retrieve the most relevant chunks from Qdrant.
-    query_vector = embed_texts_ollama([req.question])[0]
+    # 1. Embed the question ('search_query' prefix - nomic-embed is asymmetric)
+    #    and retrieve the most relevant chunks from Qdrant.
+    query_vector = embed_query_ollama(req.question)
     found = QdrantStorage().search(query_vector, req.top_k)
     contexts, sources = found["contexts"], found["sources"]
 

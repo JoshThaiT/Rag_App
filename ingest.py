@@ -15,8 +15,9 @@ Prerequisites (must be running):
 
 import argparse
 import uuid
+from datetime import date
 
-from data_loader import load_and_chunk_pdf, embed_texts_ollama, EMBED_DIM
+from data_loader import load_and_chunk_pdf, embed_texts_ollama, EMBED_DIM, EMBED_MODEL
 from vector_databse import QdrantStorage
 
 
@@ -25,19 +26,46 @@ def ingest(pdf_path: str, source_id: str | None = None, recreate: bool = False) 
     source_id = source_id or pdf_path
 
     print(f"Loading and chunking: {pdf_path}")
-    chunks = load_and_chunk_pdf(pdf_path)
+    chunks = load_and_chunk_pdf(pdf_path)  # list of dicts with text + metadata
     if not chunks:
         raise SystemExit("No text chunks were produced - is the PDF text-based (not scanned)?")
     print(f"  -> {len(chunks)} chunks")
 
     print("Embedding chunks (this can take a few minutes on CPU)...")
-    vectors = embed_texts_ollama(chunks)
+    vectors = embed_texts_ollama([c["text"] for c in chunks])
 
     print("Upserting to Qdrant...")
     store = QdrantStorage(dim=EMBED_DIM, recreate=recreate)
     # Deterministic UUIDs so re-ingesting the same source overwrites instead of duplicating.
     ids = [str(uuid.uuid5(uuid.NAMESPACE_URL, f"{source_id}:{i}")) for i in range(len(chunks))]
-    payloads = [{"source": source_id, "text": chunks[i]} for i in range(len(chunks))]
+    # 'source' now carries a citable location (section + manual page) so the
+    # /ask endpoint returns useful references without changes to QdrantStorage.
+    ingested_at = date.today().isoformat()
+    payloads = []
+    for i, c in enumerate(chunks):
+        # Neighbor IDs (within the same section) let the app expand context
+        # around a hit at query time: retrieve chunk +/- 1.
+        prev_id = ids[i - 1] if i > 0 and chunks[i - 1]["section"] == c["section"] else None
+        next_id = ids[i + 1] if i < len(chunks) - 1 and chunks[i + 1]["section"] == c["section"] else None
+        payloads.append({
+            "source": f"{source_id} | {c['section']} | Page {c['page_label']}",
+            "text": c["text"],
+            "section": c["section"],
+            "content_type": c["content_type"],      # filter/downweight 'parts_list'
+            "page_label": c["page_label"],
+            "pdf_pages": list(c["pdf_pages"]),
+            "page_revisions": c["page_revisions"],
+            "models": c["models"],                  # filter by technician's prop model
+            "refs": c["refs"],                      # figures/tables to surface later
+            "tools": c["tools"],                    # special tooling, e.g. ['TE24']
+            "consumables": c["consumables"],        # materials, e.g. ['CM12']
+            "has_warning": c["has_warning"],
+            "prev_id": prev_id,
+            "next_id": next_id,
+            "manual_revision": c["manual_revision"],
+            "embed_model": EMBED_MODEL,
+            "ingested_at": ingested_at,
+        })
     store.upsert(ids, vectors, payloads)
 
     return len(chunks)
