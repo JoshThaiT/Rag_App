@@ -73,5 +73,18 @@ class QdrantStorage:
         records = self.client.retrieve(self.collection, ids=ids, with_payload=True)
         return {str(r.id): r.payload for r in records}
 
+    def delete_by_source(self, source_id: str) -> None:
+        """Remove all points for one document before re-ingesting it. Needed
+        because deterministic UUIDs only overwrite by index: a revised doc
+        with fewer chunks would otherwise leave stale chunks behind."""
+        self.client.delete(
+            self.collection,
+            points_selector=qm.FilterSelector(
+                filter=qm.Filter(must=[
+                    qm.FieldCondition(key="source_id", match=qm.MatchValue(value=source_id)),
+                ])
+            ),
+        )
+
     def ping(self) -> bool:
         return self.client.collection_exists(self.collection)

@@ -5,12 +5,16 @@ embed the question -> search Qdrant for relevant chunks (with optional
 metadata filters) -> expand neighbor chunks -> ask a local Ollama model
 to answer using that context.
 
+The UI asks for the propeller model once per device; every question is then
+scoped to that model until the technician changes it.
+
 Build the vector DB first with `python ingest.py <pdf>`, then run:
     uvicorn main:app --host 0.0.0.0 --port 8000
 or via Docker: docker compose up -d --build
 
 Endpoints:
     GET  /          tech-facing UI (static/index.html)
+    GET  /models    distinct propeller models found in the ingested manual
     POST /ask       {"question": "...", "top_k": 5, "model": "HC-C2YF-1", "content_type": "procedure"}
     GET  /health    liveness of the API and its dependencies (Ollama, Qdrant)
 """
@@ -44,7 +48,11 @@ SYSTEM_PROMPT = (
     "Each context chunk starts with a [SECTION | Page X] header; cite the "
     "section and manual page for any instruction you give. If the context "
     "contains WARNING or CAUTION text relevant to the question, repeat it "
-    "prominently at the start of your answer."
+    "prominently at the start of your answer. The context may include both "
+    "the overhaul manual and service letters (sources starting with HC-SL-). "
+    "Service letters are issued after the manual and take precedence: if a "
+    "service letter conflicts with the manual, follow the service letter and "
+    "explicitly note the supersession."
 )
 
 _llm = ollama.Client(host=OLLAMA_URL)
@@ -67,14 +75,60 @@ app = FastAPI(title="RAG Propellers")
 class AskRequest(BaseModel):
     question: str
     top_k: int = 5
-    model: str | None = None          # e.g. "HC-C2YF-1B(L)" - filter chunks by propeller model
+    model: str | None = None          # e.g. "HC-C2YF-1B(L)" - scope answers to this propeller
     content_type: str | None = None   # 'procedure' | 'parts_list' | 'table' | 'description'
     expand_neighbors: bool = True     # pull prev/next chunks of the top hits into context
 
 
-def _build_prompt(question: str, contexts: list[str]) -> str:
+# ---------------------------------------------------------------------------
+# Model applicability
+#
+# A hard Qdrant filter on 'models' would be wrong: ~40% of chunks mention no
+# model at all (general procedures that apply to every propeller), and the
+# manual uses placeholder designations like "( )HC-( )2Y( )-1( )" where ( )
+# is a wildcard position. So instead we over-fetch and rerank in Python:
+# a chunk is applicable if it names no models, names a matching concrete
+# model, or has a placeholder pattern the technician's model satisfies.
+# ---------------------------------------------------------------------------
+
+def _placeholder_to_regex(designation: str) -> re.Pattern:
+    """'()HC-()2Y()-1()' -> regex; '()' is a wildcard, '(A,B)' alternatives,
+    '(B)' an optional suffix letter."""
+    out = []
+    for token in re.split(r'(\([A-Z0-9,]*\))', designation):
+        if token.startswith('(') and token.endswith(')'):
+            inner = token[1:-1]
+            if not inner:
+                out.append('[A-Z0-9]*')
+            elif ',' in inner:
+                out.append('(?:' + '|'.join(re.escape(x) for x in inner.split(',')) + ')')
+            else:
+                out.append('(?:' + re.escape(inner) + ')?')
+        else:
+            out.append(re.escape(token))
+    return re.compile(''.join(out))
+
+
+def _model_matches(user_model: str, chunk_model: str) -> bool:
+    u = user_model.upper().replace(' ', '')
+    m = chunk_model.upper().replace(' ', '')
+    if '(' in m:
+        return bool(_placeholder_to_regex(m).fullmatch(u))
+    return m.startswith(u) or u.startswith(m)
+
+
+def _chunk_applies(user_model: str, payload: dict) -> bool:
+    chunk_models = payload.get("models") or []
+    if not chunk_models:
+        return True  # no model mentioned -> general content, applies to all
+    return any(_model_matches(user_model, m) for m in chunk_models)
+
+
+def _build_prompt(question: str, contexts: list[str], model: str | None) -> str:
     context_block = "\n\n".join(f"- {c}" for c in contexts)
+    model_line = f"The technician is working on propeller model {model}.\n\n" if model else ""
     return (
+        f"{model_line}"
         "Use the following context from the maintenance manual to answer the question.\n\n"
         f"Context:\n{context_block}\n\n"
         f"Question: {question}\n\n"
@@ -82,12 +136,12 @@ def _build_prompt(question: str, contexts: list[str]) -> str:
     )
 
 
-def _answer(question: str, contexts: list[str]) -> str:
+def _answer(question: str, contexts: list[str], model: str | None) -> str:
     response = _llm.chat(
         model=LLM_MODEL,
         messages=[
             {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": _build_prompt(question, contexts)},
+            {"role": "user", "content": _build_prompt(question, contexts, model)},
         ],
         options={"temperature": 0.2, "num_predict": 1000},
     )
@@ -120,6 +174,31 @@ def index() -> FileResponse:
     return FileResponse(Path(__file__).parent / "static" / "index.html")
 
 
+@app.get("/models")
+def models() -> dict:
+    """Distinct concrete propeller models in the ingested manual (for the
+    model picker). Placeholder designations like '()HC-()2Y()-1()' are
+    excluded - technicians pick a real model."""
+    try:
+        store = QdrantStorage()
+        found: set[str] = set()
+        offset = None
+        while True:
+            points, offset = store.client.scroll(
+                store.collection, limit=500, offset=offset,
+                with_payload=["models"], with_vectors=False,
+            )
+            for p in points:
+                for m in (p.payload or {}).get("models", []):
+                    if '()' not in m:
+                        found.add(m)
+            if offset is None:
+                break
+        return {"models": sorted(found)}
+    except Exception as exc:
+        raise HTTPException(503, detail=f"Vector database (Qdrant at {QDRANT_URL}) is unavailable: {exc}")
+
+
 @app.get("/health")
 def health() -> dict:
     status = {"api": "ok", "ollama": "ok", "qdrant": "ok"}
@@ -146,21 +225,25 @@ def ask(req: AskRequest) -> RAGQueryResult:
     except Exception as exc:
         raise HTTPException(503, detail=f"Embedding service (Ollama at {OLLAMA_URL}) is unavailable: {exc}")
 
-    # 2. Retrieve relevant chunks, with optional metadata filters.
+    # 2. Retrieve relevant chunks. When a model is set, over-fetch and rerank
+    #    by applicability instead of hard-filtering (see note above).
+    fetch_k = req.top_k * 3 if req.model else req.top_k
     try:
         store = QdrantStorage()
-        found = store.search(
-            query_vector,
-            top_k=req.top_k,
-            content_type=req.content_type,
-            model=req.model,
-        )
+        found = store.search(query_vector, top_k=fetch_k, content_type=req.content_type)
     except Exception as exc:
         raise HTTPException(503, detail=f"Vector database (Qdrant at {QDRANT_URL}) is unavailable: {exc}")
 
     payloads = found["payloads"]
     if not payloads:
         raise HTTPException(404, detail="No matching content found - has the manual been ingested?")
+
+    if req.model:
+        applicable = [p for p in payloads if _chunk_applies(req.model, p)]
+        # Fall back to the unfiltered hits rather than answering from nothing.
+        payloads = (applicable or payloads)[:req.top_k]
+    else:
+        payloads = payloads[:req.top_k]
 
     # 3. Expand prev/next neighbors of the top hits so steps aren't cut off.
     if req.expand_neighbors:
@@ -174,7 +257,7 @@ def ask(req: AskRequest) -> RAGQueryResult:
 
     # 4. Ask the local LLM, grounded in the retrieved context.
     try:
-        answer = _answer(req.question, contexts)
+        answer = _answer(req.question, contexts, req.model)
     except Exception as exc:
         raise HTTPException(503, detail=f"Answer model (Ollama at {OLLAMA_URL}) is unavailable: {exc}")
 

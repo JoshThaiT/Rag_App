@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Propeller Manual Assistant</title>
 <style>
-  :root { --accent: #1a5276; --warn: #b03a2e; --bg: #f4f6f7; }
+  :root { --accent: #1a5276; --warn: #b03a2e; --bg: #f4f6f7; --ok: #1e8449; }
   * { box-sizing: border-box; }
   body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; margin: 0; background: var(--bg); color: #212f3c; }
   header { background: var(--accent); color: #fff; padding: 14px 20px; display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 6px; }
@@ -14,20 +14,27 @@
   main { max-width: 780px; margin: 0 auto; padding: 20px; }
   .card { background: #fff; border-radius: 8px; padding: 16px; margin-bottom: 16px; box-shadow: 0 1px 3px rgba(0,0,0,0.12); }
   textarea { width: 100%; min-height: 70px; padding: 10px; font-size: 1rem; border: 1px solid #ccc; border-radius: 6px; resize: vertical; font-family: inherit; }
+  textarea.listening { border-color: var(--ok); box-shadow: 0 0 0 2px rgba(30,132,73,0.25); }
   .row { display: flex; gap: 10px; margin-top: 10px; flex-wrap: wrap; align-items: center; }
-  input[type=text], select { padding: 8px; border: 1px solid #ccc; border-radius: 6px; font-size: 0.9rem; }
-  input[type=text] { width: 180px; }
+  input[type=text], select { padding: 9px; border: 1px solid #ccc; border-radius: 6px; font-size: 1rem; }
   button { background: var(--accent); color: #fff; border: 0; border-radius: 6px; padding: 10px 22px; font-size: 1rem; cursor: pointer; }
   button:disabled { opacity: 0.5; cursor: wait; }
+  button.secondary { background: #fff; color: var(--accent); border: 1px solid var(--accent); padding: 6px 14px; font-size: 0.85rem; }
+  .model-badge { background: #eaf2f8; border: 1px solid var(--accent); color: var(--accent); border-radius: 6px; padding: 6px 12px; font-weight: 600; display: inline-flex; align-items: center; gap: 10px; }
   .warning-banner { background: #fdecea; border-left: 4px solid var(--warn); color: var(--warn); padding: 10px 12px; border-radius: 4px; margin-bottom: 12px; font-weight: 600; }
   #answer { white-space: pre-wrap; line-height: 1.5; }
   .sources { font-size: 0.85rem; color: #566573; }
   .sources li { margin-bottom: 3px; }
   .error { color: var(--warn); font-weight: 600; }
+  .hint { font-size: 0.85rem; color: #808b96; margin-top: 8px; }
   footer { max-width: 780px; margin: 0 auto; padding: 0 20px 30px; font-size: 0.8rem; color: #808b96; }
   .spinner { display: inline-block; width: 16px; height: 16px; border: 3px solid #ccc; border-top-color: var(--accent); border-radius: 50%; animation: spin 0.8s linear infinite; vertical-align: middle; }
   @keyframes spin { to { transform: rotate(360deg); } }
   label { font-size: 0.85rem; color: #566573; }
+  h2 { font-size: 1.05rem; margin: 0 0 10px; }
+  .toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 0.85rem; color: #566573; cursor: pointer; user-select: none; }
+  .toggle input { width: 18px; height: 18px; cursor: pointer; }
+  .hf-status { font-size: 0.8rem; color: var(--ok); font-weight: 600; }
 </style>
 </head>
 <body>
@@ -36,53 +43,222 @@
   <span class="rev" id="rev"></span>
 </header>
 <main>
-  <div class="card">
-    <textarea id="question" placeholder="e.g. What is the torque for the cylinder? What tools do I need to install the preload plate?"></textarea>
+
+  <!-- Phase 1: model selection -->
+  <div class="card" id="modelGate">
+    <h2>Which propeller are you working on?</h2>
     <div class="row">
-      <label>Propeller model <input type="text" id="model" placeholder="e.g. HC-C2YF-1"></label>
-      <label>Type
-        <select id="ctype">
-          <option value="">any</option>
-          <option value="procedure">procedure</option>
-          <option value="table">tables / torque values</option>
-          <option value="parts_list">parts list</option>
-          <option value="description">description</option>
-        </select>
-      </label>
-      <button id="askBtn" onclick="ask()">Ask</button>
-      <span id="status"></span>
+      <input type="text" id="modelInput" list="modelList" placeholder="e.g. HC-C2YF-1B" style="flex:1; min-width: 220px;">
+      <datalist id="modelList"></datalist>
+      <button onclick="setModel()">Start</button>
+    </div>
+    <div class="hint">Pick from the models found in the manual, or type/dictate your designation.
+      All answers will be scoped to this propeller until you change it.</div>
+    <div class="hint error" id="gateError"></div>
+  </div>
+
+  <!-- Phase 2: Q&A -->
+  <div id="qa" style="display:none">
+    <div class="card">
+      <div class="row" style="margin: 0 0 12px; justify-content: space-between;">
+        <span class="model-badge">Working on: <span id="activeModel"></span>
+          <button class="secondary" onclick="changeModel()">Change model</button>
+        </span>
+        <label class="toggle" title="Keeps the question box focused, submits automatically when you stop dictating, and reads answers aloud.">
+          <input type="checkbox" id="handsFree" onchange="toggleHandsFree()"> Hands-free (voice)
+        </label>
+      </div>
+      <textarea id="question" placeholder="e.g. What is the torque for the cylinder? What tools do I need to install the preload plate?"></textarea>
+      <div class="row">
+        <label>Type
+          <select id="ctype">
+            <option value="">any</option>
+            <option value="procedure">procedure</option>
+            <option value="table">tables / torque values</option>
+            <option value="parts_list">parts list</option>
+            <option value="service_letter">service letters</option>
+            <option value="description">description</option>
+          </select>
+        </label>
+        <button id="askBtn" onclick="ask()">Ask</button>
+        <span id="status"></span>
+        <span class="hf-status" id="hfStatus"></span>
+      </div>
+      <div class="hint" id="hfHint" style="display:none">
+        Hands-free is on: dictate your question and pause &mdash; it submits automatically and the answer is read aloud.
+        Say <em>"change model"</em> to pick a different propeller, or <em>"stop"</em> to interrupt the speech.
+      </div>
+    </div>
+    <div class="card" id="result" style="display:none">
+      <div class="warning-banner" id="warnBanner" style="display:none">
+        &#9888; The referenced manual content contains WARNING / CAUTION notices. Read them in the manual before performing this work.
+      </div>
+      <div id="answer"></div>
+      <hr>
+      <div class="sources">
+        <strong>Sources</strong>
+        <ul id="sources"></ul>
+      </div>
     </div>
   </div>
-  <div class="card" id="result" style="display:none">
-    <div class="warning-banner" id="warnBanner" style="display:none">
-      &#9888; The referenced manual content contains WARNING / CAUTION notices. Read them in the manual before performing this work.
-    </div>
-    <div id="answer"></div>
-    <hr>
-    <div class="sources">
-      <strong>Sources</strong>
-      <ul id="sources"></ul>
-    </div>
-  </div>
+
 </main>
 <footer>
-  Answers are generated from Hartzell Overhaul Manual 113B and may be incomplete or wrong.
+  Answers are generated from Hartzell Overhaul Manual 113B and its service letters, and may be incomplete or wrong.
   Always verify torques, limits, and procedures against the current manual revision before performing maintenance.
 </footer>
 <script>
+const store = window.localStorage;
+const AUTO_SUBMIT_DELAY_MS = 2000;  // pause length after dictation before auto-submit
+let hfTimer = null;
+let asking = false;
+
+// ---------- model gate ----------
+
+async function loadModels() {
+  try {
+    const res = await fetch('/models');
+    if (!res.ok) return;
+    const data = await res.json();
+    const dl = document.getElementById('modelList');
+    dl.innerHTML = '';
+    for (const m of data.models) {
+      const opt = document.createElement('option');
+      opt.value = m;
+      dl.appendChild(opt);
+    }
+  } catch (e) { /* picker still works as free text */ }
+}
+
+function setModel() {
+  const m = document.getElementById('modelInput').value.trim().toUpperCase();
+  if (!m) {
+    document.getElementById('gateError').textContent = 'Enter a propeller model to continue.';
+    return;
+  }
+  store.setItem('prop_model', m);
+  showQA(m);
+}
+
+function changeModel() {
+  stopSpeaking();
+  store.removeItem('prop_model');
+  document.getElementById('qa').style.display = 'none';
+  document.getElementById('modelGate').style.display = 'block';
+  document.getElementById('modelInput').value = '';
+  document.getElementById('gateError').textContent = '';
+  document.getElementById('modelInput').focus();
+}
+
+function showQA(model) {
+  document.getElementById('activeModel').textContent = model;
+  document.getElementById('modelGate').style.display = 'none';
+  document.getElementById('qa').style.display = 'block';
+  document.getElementById('result').style.display = 'none';
+  focusQuestion();
+}
+
+// ---------- hands-free ----------
+
+function handsFreeOn() { return store.getItem('hands_free') === '1'; }
+
+function toggleHandsFree() {
+  const on = document.getElementById('handsFree').checked;
+  store.setItem('hands_free', on ? '1' : '0');
+  applyHandsFreeUI();
+  if (on) focusQuestion();
+  else stopSpeaking();
+}
+
+function applyHandsFreeUI() {
+  const on = handsFreeOn();
+  document.getElementById('handsFree').checked = on;
+  document.getElementById('hfHint').style.display = on ? 'block' : 'none';
+  document.getElementById('hfStatus').textContent = on ? 'listening for dictation' : '';
+  document.getElementById('question').classList.toggle('listening', on);
+}
+
+function focusQuestion() {
+  const q = document.getElementById('question');
+  q.focus();
+  applyHandsFreeUI();
+}
+
+// Dictation tools (Wispr Flow etc.) type into the focused field. In
+// hands-free mode, submit automatically after a pause in input.
+document.getElementById('question').addEventListener('input', () => {
+  if (!handsFreeOn() || asking) return;
+  clearTimeout(hfTimer);
+  const text = document.getElementById('question').value.trim();
+  if (!text) return;
+  hfTimer = setTimeout(() => {
+    const t = document.getElementById('question').value.trim();
+    if (t && !asking) ask();
+  }, AUTO_SUBMIT_DELAY_MS);
+});
+
+// Same for the model gate: dictate the model, pause, and it starts.
+document.getElementById('modelInput').addEventListener('input', () => {
+  if (!handsFreeOn()) return;
+  clearTimeout(hfTimer);
+  const text = document.getElementById('modelInput').value.trim();
+  if (!text) return;
+  hfTimer = setTimeout(setModel, AUTO_SUBMIT_DELAY_MS);
+});
+
+// ---------- voice commands & speech output ----------
+
+function voiceCommand(text) {
+  const t = text.toLowerCase().replace(/[.,!?]/g, '').trim();
+  if (/^(change|switch)( the)?( propeller)? model$/.test(t) || t === 'restart') {
+    changeModel();
+    speak('Which propeller are you working on?');
+    return true;
+  }
+  if (t === 'stop' || t === 'stop talking' || t === 'quiet') {
+    stopSpeaking();
+    return true;
+  }
+  return false;
+}
+
+function speak(text) {
+  if (!handsFreeOn() || !window.speechSynthesis) return;
+  stopSpeaking();
+  // strip citation brackets and markdown-ish noise for listening
+  const clean = text.replace(/\[[^\]]*\]/g, '').replace(/[*_#]/g, '');
+  const u = new SpeechSynthesisUtterance(clean);
+  u.rate = 1.0;
+  window.speechSynthesis.speak(u);
+}
+
+function stopSpeaking() {
+  if (window.speechSynthesis) window.speechSynthesis.cancel();
+}
+
+// ---------- ask ----------
+
 async function ask() {
-  const q = document.getElementById('question').value.trim();
-  if (!q) return;
+  const qEl = document.getElementById('question');
+  const q = qEl.value.trim();
+  if (!q || asking) return;
+  clearTimeout(hfTimer);
+
+  if (handsFreeOn() && voiceCommand(q)) {
+    qEl.value = '';
+    return;
+  }
+
   const btn = document.getElementById('askBtn');
   const status = document.getElementById('status');
+  asking = true;
   btn.disabled = true;
   status.innerHTML = '<span class="spinner"></span>';
   document.getElementById('result').style.display = 'none';
+  stopSpeaking();
   try {
-    const body = { question: q, top_k: 5 };
-    const model = document.getElementById('model').value.trim();
+    const body = { question: q, top_k: 5, model: store.getItem('prop_model') };
     const ctype = document.getElementById('ctype').value;
-    if (model) body.model = model;
     if (ctype) body.content_type = ctype;
     const res = await fetch('/ask', {
       method: 'POST',
@@ -105,15 +281,37 @@ async function ask() {
     }
     document.getElementById('result').style.display = 'block';
     status.textContent = '';
+    if (handsFreeOn()) {
+      qEl.value = '';  // clear for the next dictated question
+      const spoken = (data.has_warning
+        ? 'Warning. The referenced manual content contains warning or caution notices. '
+        : '') + data.answer;
+      speak(spoken);
+    }
   } catch (err) {
     status.innerHTML = '<span class="error">' + err.message + '</span>';
+    speak('Sorry, that request failed. ' + err.message);
   } finally {
+    asking = false;
     btn.disabled = false;
+    if (handsFreeOn()) focusQuestion();
   }
 }
+
+// ---------- wiring ----------
+
 document.getElementById('question').addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); ask(); }
 });
+document.getElementById('modelInput').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { e.preventDefault(); setModel(); }
+});
+
+loadModels();
+applyHandsFreeUI();
+const saved = store.getItem('prop_model');
+if (saved) showQA(saved);
+else if (handsFreeOn()) document.getElementById('modelInput').focus();
 </script>
 </body>
 </html>
