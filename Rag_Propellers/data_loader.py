@@ -11,6 +11,7 @@ Designed for RAG over maintenance manuals:
   and the LLM know where the instruction comes from
 """
 
+import os
 import re
 from bisect import bisect_right
 
@@ -25,9 +26,10 @@ load_dotenv()
 # NOTE: 'nomic-embed-text-v2-moe' currently crashes the Ollama runner
 # (see ollama/ollama#13426). 'nomic-embed-text' (v1.5) is the same 768 dims
 # and is stable. Pull it first: `ollama pull nomic-embed-text`
-client = ollama.Client()
-EMBED_MODEL = 'nomic-embed-text'
-EMBED_DIM = 768
+OLLAMA_URL = os.getenv('OLLAMA_URL', 'http://localhost:11434')
+client = ollama.Client(host=OLLAMA_URL)
+EMBED_MODEL = os.getenv('EMBED_MODEL', 'nomic-embed-text')
+EMBED_DIM = int(os.getenv('EMBED_DIM', '768'))
 
 # Smaller chunks than before: technician queries are specific ("torque for
 # hub bolts"), and tighter chunks embed more distinctly.
