@@ -22,11 +22,21 @@ env/
 # Local Qdrant storage (the vector DB data - rebuild with ingest.py)
 qdrant_storage/
 
+# Source documents - proprietary Hartzell OEM manuals & service letters.
+# Rebuildable inputs (download_service_letters.py fetches the letters), not
+# code, and copyrighted - keep them out of version history.
+*.pdf
+service_letters/
+
 # Logs
 *.log
 
 # Jupyter
 .ipynb_checkpoints/
+
+# Stale duplicate of the whole project - kept on disk but out of the repo.
+# Delete the folder once you've confirmed nothing in it is needed.
+Rag_Propellers/
 
 # OS / editor
 .DS_Store

@@ -39,18 +39,20 @@ class QdrantStorage:
         vector: list[float],
         top_k: int = 5,
         content_type: str | None = None,
-        model: str | None = None,
     ) -> dict:
-        """Vector search with optional metadata filters.
+        """Vector search with an optional content_type filter.
 
         content_type: 'procedure' | 'parts_list' | 'table' | 'description'
-        model: propeller model, matches any element of the chunk's 'models' list
+
+        Note: there is deliberately NO hard 'model' filter here. ~40% of chunks
+        name no model (general procedures) and the manual uses '( )' wildcard
+        designations, so a MatchValue filter would wrongly drop applicable
+        content. Model applicability is reranked in Python by the /ask handler
+        (see main.py) after over-fetching.
         """
         must = []
         if content_type:
             must.append(qm.FieldCondition(key="content_type", match=qm.MatchValue(value=content_type)))
-        if model:
-            must.append(qm.FieldCondition(key="models", match=qm.MatchValue(value=model)))
         query_filter = qm.Filter(must=must) if must else None
 
         hits = self.client.query_points(

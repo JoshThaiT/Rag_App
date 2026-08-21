@@ -24,11 +24,15 @@ import logging
 import os
 import re
 import time
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
+
+import tempfile
 
 import ollama
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
@@ -40,6 +44,11 @@ load_dotenv()
 
 # Local Ollama model used to answer queries. Pull it first: `ollama pull granite4.1:3b`
 LLM_MODEL = os.getenv("LLM_MODEL", "granite4.1:3b")
+
+# Wall-clock cap on Ollama calls so a wedged model can't tie up a worker forever.
+OLLAMA_TIMEOUT = float(os.getenv("OLLAMA_TIMEOUT", "120"))
+
+log = logging.getLogger("uvicorn.error")
 
 SYSTEM_PROMPT = (
     "You answer questions for aircraft maintenance technicians based on the "
@@ -55,7 +64,22 @@ SYSTEM_PROMPT = (
     "explicitly note the supersession."
 )
 
-_llm = ollama.Client(host=OLLAMA_URL)
+_llm = ollama.Client(host=OLLAMA_URL, timeout=OLLAMA_TIMEOUT)
+
+
+# ---------------------------------------------------------------------------
+# Shared Qdrant handle. QdrantClient connects lazily (construction opens no
+# socket), so a single module-level store is safe to build up front and reuse
+# across requests instead of paying a new client per /ask, /models and /health.
+# ---------------------------------------------------------------------------
+_store: QdrantStorage | None = None
+
+
+def get_store() -> QdrantStorage:
+    global _store
+    if _store is None:
+        _store = QdrantStorage()
+    return _store
 
 # ---------------------------------------------------------------------------
 # Query audit log: one JSON line per question, in logs/queries.jsonl
@@ -65,7 +89,12 @@ LOG_DIR.mkdir(parents=True, exist_ok=True)
 _query_log = logging.getLogger("queries")
 _query_log.setLevel(logging.INFO)
 if not _query_log.handlers:
-    _handler = logging.FileHandler(LOG_DIR / "queries.jsonl", encoding="utf-8")
+    # Rotate so the audit trail can't grow without bound. Keeps ~50 MB total
+    # (5 x 10 MB); the current file stays queries.jsonl, older ones get a
+    # .1/.2/... suffix. Back these up if long-term retention matters.
+    _handler = RotatingFileHandler(
+        LOG_DIR / "queries.jsonl", maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8"
+    )
     _handler.setFormatter(logging.Formatter("%(message)s"))
     _query_log.addHandler(_handler)
 
@@ -174,13 +203,22 @@ def index() -> FileResponse:
     return FileResponse(Path(__file__).parent / "static" / "index.html")
 
 
+# Distinct-models list backs a UI dropdown and only changes on re-ingest, so a
+# short TTL cache keeps a full collection scroll off the hot path.
+_MODELS_TTL = float(os.getenv("MODELS_CACHE_TTL", "60"))
+_models_cache: tuple[float, list[str]] | None = None
+
+
 @app.get("/models")
 def models() -> dict:
     """Distinct concrete propeller models in the ingested manual (for the
     model picker). Placeholder designations like '()HC-()2Y()-1()' are
     excluded - technicians pick a real model."""
+    global _models_cache
+    if _models_cache and time.time() - _models_cache[0] < _MODELS_TTL:
+        return {"models": _models_cache[1]}
     try:
-        store = QdrantStorage()
+        store = get_store()
         found: set[str] = set()
         offset = None
         while True:
@@ -194,9 +232,42 @@ def models() -> dict:
                         found.add(m)
             if offset is None:
                 break
-        return {"models": sorted(found)}
-    except Exception as exc:
-        raise HTTPException(503, detail=f"Vector database (Qdrant at {QDRANT_URL}) is unavailable: {exc}")
+        result = sorted(found)
+        _models_cache = (time.time(), result)
+        return {"models": result}
+    except Exception:
+        log.exception("Qdrant scroll for /models failed (QDRANT_URL=%s)", QDRANT_URL)
+        raise HTTPException(503, detail="Vector database is unavailable.")
+
+
+@app.post("/transcribe")
+async def transcribe(audio: UploadFile) -> dict:
+    """Local Whisper speech-to-text. Accepts any browser-recorded audio blob
+    (webm/opus etc.). First request loads (and on first run downloads) the
+    Whisper model, so it can take a while - subsequent requests are fast."""
+    from whisper_stt import transcribe_file
+    data = await audio.read()
+    if not data:
+        raise HTTPException(400, detail="Empty audio upload.")
+    suffix = Path(audio.filename or "clip.webm").suffix or ".webm"
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+            tmp.write(data)
+            tmp_path = tmp.name
+        # faster-whisper is a blocking CPU/C call; keep it off the event loop
+        # so one dictation doesn't stall every other in-flight request.
+        result = await run_in_threadpool(transcribe_file, tmp_path)
+    except Exception:
+        log.exception("Transcription failed")
+        raise HTTPException(503, detail="Transcription failed.")
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    return result
 
 
 @app.get("/health")
@@ -207,11 +278,16 @@ def health() -> dict:
     except Exception:
         status["ollama"] = "unreachable"
     try:
-        if not QdrantStorage().ping():
+        if not get_store().ping():
             status["qdrant"] = "collection missing - run ingest.py"
     except Exception:
         status["qdrant"] = "unreachable"
-    status["status"] = "ok" if all(v == "ok" for v in status.values()) else "degraded"
+    try:
+        import faster_whisper  # noqa: F401
+        status["whisper"] = "ok (model loads on first dictation)"
+    except Exception as exc:
+        status["whisper"] = f"NOT INSTALLED - rebuild/reinstall deps ({exc})"
+    status["status"] = "ok" if all(str(v).startswith("ok") or k == "status" for k, v in status.items()) else "degraded"
     return status
 
 
@@ -222,17 +298,19 @@ def ask(req: AskRequest) -> RAGQueryResult:
     # 1. Embed the question ('search_query' prefix - nomic-embed is asymmetric).
     try:
         query_vector = embed_query_ollama(req.question)
-    except Exception as exc:
-        raise HTTPException(503, detail=f"Embedding service (Ollama at {OLLAMA_URL}) is unavailable: {exc}")
+    except Exception:
+        log.exception("Embedding failed (OLLAMA_URL=%s)", OLLAMA_URL)
+        raise HTTPException(503, detail="Embedding service is unavailable.")
 
     # 2. Retrieve relevant chunks. When a model is set, over-fetch and rerank
     #    by applicability instead of hard-filtering (see note above).
     fetch_k = req.top_k * 3 if req.model else req.top_k
     try:
-        store = QdrantStorage()
+        store = get_store()
         found = store.search(query_vector, top_k=fetch_k, content_type=req.content_type)
-    except Exception as exc:
-        raise HTTPException(503, detail=f"Vector database (Qdrant at {QDRANT_URL}) is unavailable: {exc}")
+    except Exception:
+        log.exception("Qdrant search failed (QDRANT_URL=%s)", QDRANT_URL)
+        raise HTTPException(503, detail="Vector database is unavailable.")
 
     payloads = found["payloads"]
     if not payloads:
@@ -258,8 +336,9 @@ def ask(req: AskRequest) -> RAGQueryResult:
     # 4. Ask the local LLM, grounded in the retrieved context.
     try:
         answer = _answer(req.question, contexts, req.model)
-    except Exception as exc:
-        raise HTTPException(503, detail=f"Answer model (Ollama at {OLLAMA_URL}) is unavailable: {exc}")
+    except Exception:
+        log.exception("Answer model failed (OLLAMA_URL=%s)", OLLAMA_URL)
+        raise HTTPException(503, detail="Answer model is unavailable.")
 
     result = RAGQueryResult(
         answer=answer,

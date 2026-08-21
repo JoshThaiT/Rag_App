@@ -24,12 +24,15 @@ services:
       OLLAMA_URL: http://host.docker.internal:11434
       QDRANT_COLLECTION: manuals
       LLM_MODEL: granite4.1:3b
+      WHISPER_MODEL: small        # tiny/base/small/medium - bigger = more accurate, slower
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
-      - ./logs:/app/logs   # query audit log persists on the host
+      - ./logs:/app/logs          # query audit log persists on the host
+      - whisper_cache:/home/appuser/.cache  # downloaded Whisper model persists across rebuilds (container runs as appuser)
     depends_on:
       - qdrant
 
 volumes:
   qdrant_data:
+  whisper_cache:
