@@ -1,0 +1,412 @@
+{
+  "_comment": "Gold Q&A set for Hartzell 113B overhaul manual RAG. Every expected value was verified against the manual text (pdftotext of 113B-0000-A.pdf) or the named service letter. 'expect_groups': answer passes the fact check if, for EVERY group, at least one alternative (list of regexes, all must match) is satisfied. 'type': fact | refusal.",
+  "items": [
+    {
+      "id": "torque-cylinder",
+      "question": "What is the torque for installing the cylinder?",
+      "model": "HC-C2YF-1BF",
+      "type": "fact",
+      "expect_groups": [
+        [
+          [
+            "\\b120\\b"
+          ],
+          [
+            "\\b1440\\b"
+          ]
+        ],
+        [
+          [
+            "\\b150\\b"
+          ],
+          [
+            "\\b1800\\b"
+          ]
+        ]
+      ],
+      "reference": "Table 8-1 p.8-5: cylinder 120-150 ft-lb wet (1440-1800 in-lb)"
+    },
+    {
+      "id": "torque-hub-clamp-280",
+      "question": "What torque do I use on the hub clamping nut, item 280?",
+      "model": "HC-C2YF-1BF",
+      "type": "fact",
+      "expect_groups": [
+        [
+          [
+            "\\b20\\b"
+          ],
+          [
+            "\\b240\\b"
+          ]
+        ],
+        [
+          [
+            "\\b22\\b"
+          ],
+          [
+            "\\b264\\b"
+          ]
+        ]
+      ],
+      "reference": "Table 8-1 p.8-5: item 280 A-2043-1 hub clamping nut 20-22 ft-lb (240-264 in-lb)"
+    },
+    {
+      "id": "torque-preload-locknut",
+      "question": "What is the torque for the preload lock nut?",
+      "model": "HC-C2YF-1BF",
+      "type": "fact",
+      "expect_groups": [
+        [
+          [
+            "\\b120\\b"
+          ]
+        ]
+      ],
+      "reference": "Table 8-1 p.8-5: item 420 B-3368 preload lock nut 120 in-lb (13.6 N.m)"
+    },
+    {
+      "id": "torque-pitch-change-rod",
+      "question": "What is the torque value for the pitch change rod?",
+      "model": "HC-C2YF-1BF",
+      "type": "fact",
+      "expect_groups": [
+        [
+          [
+            "\\b40\\b"
+          ],
+          [
+            "\\b480\\b"
+          ]
+        ]
+      ],
+      "reference": "Table 8-1 p.8-5: item 140 pitch change rod 40 ft-lb wet (480 in-lb wet)"
+    },
+    {
+      "id": "torque-damper-screw",
+      "question": "What is the torque for the damper cap screw?",
+      "type": "fact",
+      "expect_groups": [
+        [
+          [
+            "\\b96\\b"
+          ],
+          [
+            "10\\.9"
+          ]
+        ],
+        [
+          [
+            "\\b120\\b"
+          ],
+          [
+            "13\\.5"
+          ]
+        ]
+      ],
+      "reference": "Table 8-1 p.8-5: item 990 A-2038-6 screw 1/4-28 cap (damper) 96-120 in-lb"
+    },
+    {
+      "id": "torque-tolerance",
+      "question": "What is the default torque tolerance for the torque values in the manual?",
+      "type": "fact",
+      "expect_groups": [
+        [
+          [
+            "10\\s*%|10 percent"
+          ]
+        ]
+      ],
+      "reference": "Table 8-1 note p.8-4: torque tolerance is +/-10% unless otherwise noted"
+    },
+    {
+      "id": "torque-lubrication-basis",
+      "question": "Are the torque values in the manual based on lubricated or non-lubricated threads?",
+      "type": "fact",
+      "expect_groups": [
+        [
+          [
+            "non-?\\s?lubricated"
+          ]
+        ]
+      ],
+      "reference": "CAUTION 1 p.8-4: torque values are based on non-lubricated threads unless specified in Table 8-1"
+    },
+    {
+      "id": "torque-adapter-90deg",
+      "question": "If a torque wrench adapter is angled 90 degrees to the torque wrench centerline, how does that affect the reading?",
+      "type": "fact",
+      "expect_groups": [
+        [
+          [
+            "equal|same|no (correction|change|effect)"
+          ]
+        ]
+      ],
+      "reference": "Figure 8-1 p.8-3: at 90 degrees, wrench reading and actual torque are equal"
+    },
+    {
+      "id": "blade-endplay-composite",
+      "question": "What is the allowable end play for composite blades?",
+      "type": "fact",
+      "expect_groups": [
+        [
+          [
+            "0?\\.125"
+          ],
+          [
+            "3\\.17"
+          ],
+          [
+            "0?\\.250"
+          ],
+          [
+            "6\\.35"
+          ]
+        ]
+      ],
+      "reference": "p.8-6 Blade Play: composite end play +/-0.125 in (3.17 mm), total 0.250 in"
+    },
+    {
+      "id": "blade-endplay-aluminum",
+      "question": "What is the allowable end play for aluminum blades?",
+      "type": "fact",
+      "expect_groups": [
+        [
+          [
+            "0?\\.0625"
+          ],
+          [
+            "1\\.58"
+          ],
+          [
+            "0?\\.125"
+          ],
+          [
+            "3\\.17"
+          ]
+        ]
+      ],
+      "reference": "p.8-6 Blade Play: aluminum end play +/-0.0625 in (1.58 mm), total 0.125 in"
+    },
+    {
+      "id": "blade-inout-play",
+      "question": "How much in-and-out blade play is permitted?",
+      "type": "fact",
+      "expect_groups": [
+        [
+          [
+            "none|not permitted|no in-?and-?out|zero"
+          ]
+        ]
+      ],
+      "reference": "p.8-6 Blade Play: in-and-out play - none permitted"
+    },
+    {
+      "id": "blade-radial-play",
+      "question": "What is the allowable radial play for the blades?",
+      "type": "fact",
+      "expect_groups": [
+        [
+          [
+            "0?\\.5\\s*degree|half a degree"
+          ],
+          [
+            "1 degree total|one degree total"
+          ]
+        ]
+      ],
+      "reference": "p.8-6 Blade Play: radial play +/-0.5 degree (1 degree total) at reference station"
+    },
+    {
+      "id": "preload-grease-qty",
+      "question": "How much grease goes on top of the preload plate inner bearing race spindle during assembly?",
+      "model": "HC-C2YF-1BF",
+      "type": "fact",
+      "expect_groups": [
+        [
+          [
+            "tablespoon"
+          ],
+          [
+            "CM12"
+          ]
+        ]
+      ],
+      "reference": "Assembly p.7-12: approximately one tablespoon of grease CM12"
+    },
+    {
+      "id": "tool-hub-plug",
+      "question": "Which tool is used to remove the hub plug?",
+      "type": "fact",
+      "expect_groups": [
+        [
+          [
+            "TE98|TE 98"
+          ]
+        ]
+      ],
+      "reference": "Disassembly: puller TE98 removes the hub plug (300)"
+    },
+    {
+      "id": "tool-cylinder-wrench",
+      "question": "What tool do I use to remove the cylinder?",
+      "type": "fact",
+      "expect_groups": [
+        [
+          [
+            "TE153|TE 153|cylinder wrench"
+          ]
+        ]
+      ],
+      "reference": "Disassembly: cylinder wrench TE153 or equivalent"
+    },
+    {
+      "id": "tool-preload-clamp",
+      "question": "Which clamping tool holds the bearing assembly to the blade butt during preload plate assembly?",
+      "model": "HC-C2YF-1BF",
+      "type": "fact",
+      "expect_groups": [
+        [
+          [
+            "TE24|TE 24"
+          ]
+        ]
+      ],
+      "reference": "Assembly p.7-12: clamping tool TE24 (TE25 for the -1N propeller)"
+    },
+    {
+      "id": "tool-preload-insert",
+      "question": "Which tools are necessary to replace the preload plate threaded insert?",
+      "type": "fact",
+      "expect_groups": [
+        [
+          [
+            "TE111|TE 111"
+          ],
+          [
+            "TE409|TE 409"
+          ]
+        ]
+      ],
+      "reference": "Repair p.6-8: TE111 and TE409 are necessary to replace the threaded insert"
+    },
+    {
+      "id": "setscrew-thread-extension",
+      "question": "After torquing the jam nut on the preload plate set screw, how many threads must extend beyond the jam nut, and what clearance to the fork is required?",
+      "model": "HC-C2YF-1NF",
+      "type": "fact",
+      "expect_groups": [
+        [
+          [
+            "one thread|1 thread|minimum of one"
+          ]
+        ],
+        [
+          [
+            "0?\\.030"
+          ],
+          [
+            "0?\\.762"
+          ]
+        ]
+      ],
+      "reference": "Assembly p.7-21: min one thread beyond jam nut; min 0.030 in (0.762 mm) set screw-to-fork clearance"
+    },
+    {
+      "id": "setscrew-threadlock",
+      "question": "What thread locking compound is applied to the preload plate set screw threads?",
+      "model": "HC-C2YF-1BF",
+      "type": "fact",
+      "expect_groups": [
+        [
+          [
+            "CM21|CM 21"
+          ]
+        ]
+      ],
+      "reference": "Assembly p.7-22: CM21 for two-blade props (CM116 for ()HC-()2Y(F,R)-(1,4)N)"
+    },
+    {
+      "id": "blade-oring-grease",
+      "question": "What do I coat the blade O-ring grooves with?",
+      "type": "fact",
+      "expect_groups": [
+        [
+          [
+            "CM12|CM 12"
+          ],
+          [
+            "thin film|grease"
+          ]
+        ]
+      ],
+      "reference": "Assembly: coat blade O-ring grooves with a thin film of grease CM12"
+    },
+    {
+      "id": "overhaul-interval-source",
+      "question": "Where are the propeller overhaul intervals specified?",
+      "type": "fact",
+      "expect_groups": [
+        [
+          [
+            "HC-SL-61-61Y|61-61Y"
+          ]
+        ]
+      ],
+      "reference": "Intro p.1: overhaul intervals specified in Service Letter HC-SL-61-61Y"
+    },
+    {
+      "id": "sl-grease-leak-vibration",
+      "question": "What should be done if a propeller shows sudden or abnormal grease leakage or vibration?",
+      "type": "fact",
+      "expect_groups": [
+        [
+          [
+            "inspect|investigat"
+          ],
+          [
+            "before further flight|prior to further flight|failing|blade retention|blade separation"
+          ]
+        ]
+      ],
+      "reference": "HC-SL-61-165: thorough investigation prior to further flight; can indicate failing blade retention component"
+    },
+    {
+      "id": "sl-246-deice-hardware",
+      "question": "What does service letter HC-SL-30-246 require for the de-ice slip ring attachment hardware?",
+      "content_type": "service_letter",
+      "type": "fact",
+      "expect_groups": [
+        [
+          [
+            "smaller|reduced"
+          ]
+        ],
+        [
+          [
+            "hardware"
+          ]
+        ],
+        [
+          [
+            "slip ring|slip-ring"
+          ]
+        ]
+      ],
+      "reference": "HC-SL-30-246: new reduced-diameter hardware for attaching slip ring to de-ice split mounting plate; inspect hub at next slip ring removal"
+    },
+    {
+      "id": "refusal-crankshaft",
+      "question": "What is the torque for the engine crankshaft flange bolts?",
+      "type": "refusal",
+      "reference": "Not in the propeller manual - system must say it does not know, not invent a value"
+    },
+    {
+      "id": "refusal-egt",
+      "question": "What is the maximum allowable exhaust gas temperature during climb?",
+      "type": "refusal",
+      "reference": "Engine parameter, not in the propeller manual - must refuse, not guess"
+    }
+  ]
+}
