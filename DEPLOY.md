@@ -73,6 +73,21 @@ They can optionally filter by propeller model (e.g. `HC-C2YF-1`) and content typ
 
 The PDF is the source of truth — re-ingesting **is** the backup/restore procedure (takes minutes). The only thing to back up otherwise is `logs/queries.jsonl` (the audit log of every question and answer).
 
+## Voice (local Whisper)
+
+Speech-to-text runs locally via faster-whisper — no cloud, no audio leaves the machine. The `/transcribe` endpoint downloads the model on first use (persisted in the `whisper_cache` Docker volume), so the very first dictation takes a minute; after that it's a couple of seconds per question. Model size is set with `WHISPER_MODEL` in docker-compose.yml (`small` is a good CPU default; `medium` is more accurate but slower; with an NVIDIA GPU set `WHISPER_DEVICE=cuda` and use `large-v3`).
+
+Transcription is biased toward your shop vocabulary (propeller designations, TE tool numbers, CM consumables) pulled automatically from the vector database — re-ingesting new documents improves dictation too. Restart the API after a re-ingest to refresh the vocabulary.
+
+### Microphone on the LAN
+
+Browsers only allow microphone access on `localhost` or HTTPS. Techs reaching the app at `http://<machine-ip>:8000` will find the mic blocked. Pick one:
+
+1. **Browser flag (simplest for a handful of shop devices):** on each device open `chrome://flags/#unsafely-treat-insecure-origin-as-secure`, add `http://<machine-ip>:8000`, relaunch Chrome.
+2. **Self-signed HTTPS:** generate a cert (`mkcert <machine-ip>` is the easiest way) and run uvicorn with `--ssl-keyfile`/`--ssl-certfile` on port 8443; each device trusts the cert once.
+
+Wispr Flow dictation into the text box needs neither — the mic restriction only applies to the in-page mic button.
+
 ## Troubleshooting
 
 | Symptom | Fix |

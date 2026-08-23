@@ -35,6 +35,14 @@
   .toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 0.85rem; color: #566573; cursor: pointer; user-select: none; }
   .toggle input { width: 18px; height: 18px; cursor: pointer; }
   .hf-status { font-size: 0.8rem; color: var(--ok); font-weight: 600; }
+  button.mic { background: #fff; color: var(--accent); border: 2px solid var(--accent); border-radius: 50%; width: 46px; height: 46px; padding: 0; font-size: 1.3rem; line-height: 1; }
+  button.mic.recording { background: var(--warn); border-color: var(--warn); color: #fff; animation: pulse 1.2s ease-in-out infinite; }
+  @keyframes pulse { 0%,100% { box-shadow: 0 0 0 0 rgba(176,58,46,0.5); } 50% { box-shadow: 0 0 0 10px rgba(176,58,46,0); } }
+  /* live mic level meter: shows input level vs speech threshold while recording */
+  .meter { display: none; width: 90px; height: 10px; background: #e5e8e8; border-radius: 5px; overflow: hidden; position: relative; vertical-align: middle; }
+  .meter.on { display: inline-block; }
+  .meter .fill { height: 100%; width: 0%; background: var(--ok); transition: width 80ms linear; }
+  .meter .thresh { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--warn); }
 </style>
 </head>
 <body>
@@ -50,6 +58,7 @@
     <div class="row">
       <input type="text" id="modelInput" list="modelList" placeholder="e.g. HC-C2YF-1B" style="flex:1; min-width: 220px;">
       <datalist id="modelList"></datalist>
+      <button class="mic" id="micGate" onclick="toggleMic('modelInput')" title="Dictate the model">&#127908;</button>
       <button onclick="setModel()">Start</button>
     </div>
     <div class="hint">Pick from the models found in the manual, or type/dictate your designation.
@@ -64,7 +73,7 @@
         <span class="model-badge">Working on: <span id="activeModel"></span>
           <button class="secondary" onclick="changeModel()">Change model</button>
         </span>
-        <label class="toggle" title="Keeps the question box focused, submits automatically when you stop dictating, and reads answers aloud.">
+        <label class="toggle" title="Starts listening immediately, submits automatically when you stop talking, and reads answers aloud.">
           <input type="checkbox" id="handsFree" onchange="toggleHandsFree()"> Hands-free (voice)
         </label>
       </div>
@@ -80,13 +89,17 @@
             <option value="description">description</option>
           </select>
         </label>
+        <button class="mic" id="micQ" onclick="toggleMic('question')" title="Dictate your question">&#127908;</button>
         <button id="askBtn" onclick="ask()">Ask</button>
+        <span class="meter" id="meter"><span class="fill" id="meterFill"></span><span class="thresh" id="meterThresh"></span></span>
         <span id="status"></span>
         <span class="hf-status" id="hfStatus"></span>
       </div>
       <div class="hint" id="hfHint" style="display:none">
-        Hands-free is on: dictate your question and pause &mdash; it submits automatically and the answer is read aloud.
-        Say <em>"change model"</em> to pick a different propeller, or <em>"stop"</em> to interrupt the speech.
+        Hands-free is on: just talk &mdash; the green meter shows your voice being picked up.
+        Recording stops by itself when you go quiet, the transcript is shown for a moment, then submitted.
+        The answer is read aloud and the mic re-arms. Say <em>"change model"</em> to pick a different propeller,
+        or <em>"stop"</em> to interrupt the speech. Edit the text box to cancel an auto-submit.
       </div>
     </div>
     <div class="card" id="result" style="display:none">
@@ -109,9 +122,10 @@
 </footer>
 <script>
 const store = window.localStorage;
-const AUTO_SUBMIT_DELAY_MS = 2000;  // pause length after dictation before auto-submit
-let hfTimer = null;
+const AUTO_SUBMIT_DELAY_MS = 2500;  // review window after transcription before auto-submit
+let hfTimer = null;                 // pending auto-submit timer (hands-free)
 let asking = false;
+let speaking = false;               // TTS in progress - never record while true
 
 // ---------- model gate ----------
 
@@ -138,10 +152,12 @@ function setModel() {
   }
   store.setItem('prop_model', m);
   showQA(m);
+  if (handsFreeOn()) rearmMic();
 }
 
 function changeModel() {
   stopSpeaking();
+  clearTimeout(hfTimer);
   store.removeItem('prop_model');
   document.getElementById('qa').style.display = 'none';
   document.getElementById('modelGate').style.display = 'block';
@@ -166,15 +182,25 @@ function toggleHandsFree() {
   const on = document.getElementById('handsFree').checked;
   store.setItem('hands_free', on ? '1' : '0');
   applyHandsFreeUI();
-  if (on) focusQuestion();
-  else stopSpeaking();
+  if (on) {
+    focusQuestion();
+    // Start listening right away - the toggle click is a user gesture, so
+    // getUserMedia and AudioContext are both permitted here.
+    micLoop = true;
+    rearmMic();
+  } else {
+    stopSpeaking();
+    clearTimeout(hfTimer);
+    micLoop = false;
+    if (isRecording()) stopRecording();
+  }
 }
 
 function applyHandsFreeUI() {
   const on = handsFreeOn();
   document.getElementById('handsFree').checked = on;
   document.getElementById('hfHint').style.display = on ? 'block' : 'none';
-  document.getElementById('hfStatus').textContent = on ? 'listening for dictation' : '';
+  document.getElementById('hfStatus').textContent = on ? 'hands-free on' : '';
   document.getElementById('question').classList.toggle('listening', on);
 }
 
@@ -184,27 +210,214 @@ function focusQuestion() {
   applyHandsFreeUI();
 }
 
-// Dictation tools (Wispr Flow etc.) type into the focused field. In
-// hands-free mode, submit automatically after a pause in input.
-document.getElementById('question').addEventListener('input', () => {
-  if (!handsFreeOn() || asking) return;
-  clearTimeout(hfTimer);
-  const text = document.getElementById('question').value.trim();
-  if (!text) return;
-  hfTimer = setTimeout(() => {
-    const t = document.getElementById('question').value.trim();
-    if (t && !asking) ask();
-  }, AUTO_SUBMIT_DELAY_MS);
-});
+// External dictation tools (Wispr Flow etc.) type into the focused field
+// without firing events. This watcher only backs up that path: it is skipped
+// whenever our own mic pipeline is active (recording, pending auto-submit,
+// asking, or speaking), so it can never double-submit.
+const watched = [
+  { id: 'question',   submit: () => ask(),      last: '', stableSince: 0 },
+  { id: 'modelInput', submit: () => setModel(), last: '', stableSince: 0 },
+];
 
-// Same for the model gate: dictate the model, pause, and it starts.
-document.getElementById('modelInput').addEventListener('input', () => {
-  if (!handsFreeOn()) return;
+setInterval(() => {
+  if (!handsFreeOn() || asking || speaking || isRecording() || hfTimer) return;
+  const now = Date.now();
+  for (const w of watched) {
+    const el = document.getElementById(w.id);
+    if (!el || el.offsetParent === null) continue;  // only the visible phase
+    const val = el.value.trim();
+    if (val !== w.last) {
+      w.last = val;
+      w.stableSince = now;
+      continue;
+    }
+    if (val && now - w.stableSince >= AUTO_SUBMIT_DELAY_MS) {
+      w.stableSince = now;  // avoid double-fire
+      w.last = '';
+      w.submit();
+    }
+  }
+}, 300);
+
+// ---------- microphone -> local Whisper (/transcribe) ----------
+
+const MAX_RECORD_MS = 25000;       // hard cap per clip
+const SILENCE_STOP_MS = 1700;      // stop this long after speech ends
+const NO_SPEECH_STOP_MS = 8000;    // give up if nothing was said
+let mediaStream = null, mediaRecorder = null, recChunks = [], recTarget = null;
+let recCapTimer = null, vadRaf = null, audioCtx = null;
+let micLoop = false;               // hands-free: re-arm mic after each spoken answer
+
+function micButtons() { return [document.getElementById('micQ'), document.getElementById('micGate')].filter(Boolean); }
+function micUI(recording) {
+  for (const b of micButtons()) b.classList.toggle('recording', recording);
+  document.getElementById('meter').classList.toggle('on', recording);
+}
+function isRecording() { return !!(mediaRecorder && mediaRecorder.state === 'recording'); }
+function setStatus(html) { document.getElementById('status').innerHTML = html; }
+
+async function toggleMic(targetId) {
+  if (isRecording()) { micLoop = false; stopRecording(); return; }
+  micLoop = handsFreeOn();
+  await startRecording(targetId);
+}
+
+async function startRecording(targetId) {
+  if (isRecording() || speaking) return;
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    setStatus('<span class="error">Microphone needs HTTPS or localhost - see DEPLOY.md ("Microphone on the LAN").</span>');
+    return;
+  }
+  try {
+    mediaStream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+  } catch (e) {
+    setStatus('<span class="error">Microphone permission denied.</span>');
+    micLoop = false;
+    return;
+  }
+  recTarget = targetId;
+  recChunks = [];
+  mediaRecorder = new MediaRecorder(mediaStream);
+  mediaRecorder.ondataavailable = (e) => { if (e.data.size) recChunks.push(e.data); };
+  mediaRecorder.onstop = onRecordingStop;
+  mediaRecorder.start();
+  micUI(true);
+  setStatus('listening&hellip; (speak now)');
+  startVAD();
+  recCapTimer = setTimeout(stopRecording, MAX_RECORD_MS);
+}
+
+function stopRecording() {
+  clearTimeout(recCapTimer);
+  if (vadRaf) cancelAnimationFrame(vadRaf);
+  vadRaf = null;
+  if (isRecording()) mediaRecorder.stop();
+  if (audioCtx) { audioCtx.close().catch(() => {}); audioCtx = null; }
+  micUI(false);
+}
+
+// Voice-activity detection with an adaptive noise floor.
+//
+// The floor starts low and tracks quiet passages with a slow-moving average
+// (rising slowly toward noise, falling quickly when it gets quieter), so
+// it works whether the user starts talking immediately or after a pause -
+// the old fixed 400 ms "calibration" set the baseline from the user's own
+// speech if they started right away, and then never detected anything.
+// Speech = level above max(floor * 3, ABS_MIN). The meter visualizes both.
+const ABS_MIN_THRESHOLD = 0.010;
+
+function startVAD() {
+  audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  // On re-arm (no user gesture) Chrome creates the context suspended -
+  // without resume() the analyser reads silence forever.
+  if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+  const src = audioCtx.createMediaStreamSource(mediaStream);
+  const analyser = audioCtx.createAnalyser();
+  analyser.fftSize = 1024;
+  src.connect(analyser);
+  const buf = new Float32Array(analyser.fftSize);
+  const t0 = performance.now();
+  let noiseFloor = 0.003;   // optimistic start; adapts up in noisy shops (capped)
+  let spoke = false, lastVoice = 0;
+
+  function tick() {
+    if (!isRecording()) return;
+    analyser.getFloatTimeDomainData(buf);
+    let sum = 0;
+    for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
+    const rms = Math.sqrt(sum / buf.length);
+    const now = performance.now();
+    const threshold = Math.max(noiseFloor * 3, ABS_MIN_THRESHOLD);
+    if (rms > threshold) {
+      spoke = true;
+      lastVoice = now;
+    } else {
+      // adapt the floor only on sub-threshold audio (i.e. actual background)
+      noiseFloor = rms < noiseFloor
+        ? noiseFloor * 0.7 + rms * 0.3          // quieter: fall fast
+        : Math.min(0.02, noiseFloor * 0.98 + rms * 0.02);  // louder: rise slowly, capped
+    }
+    updateMeter(rms, threshold);
+    if (spoke && now - lastVoice > SILENCE_STOP_MS) { stopRecording(); return; }
+    if (!spoke && now - t0 > NO_SPEECH_STOP_MS) { stopRecording(); return; }
+    vadRaf = requestAnimationFrame(tick);
+  }
+  vadRaf = requestAnimationFrame(tick);
+}
+
+function updateMeter(rms, threshold) {
+  // map 0..0.15 rms onto 0..100% for a readable bar
+  const pct = (v) => Math.min(100, (v / 0.15) * 100);
+  document.getElementById('meterFill').style.width = pct(rms) + '%';
+  document.getElementById('meterThresh').style.left = pct(threshold) + '%';
+}
+
+async function onRecordingStop() {
+  if (mediaStream) { mediaStream.getTracks().forEach(t => t.stop()); mediaStream = null; }
+  const blob = new Blob(recChunks, { type: (mediaRecorder && mediaRecorder.mimeType) || 'audio/webm' });
+  recChunks = [];
+  if (blob.size < 2000) {   // nothing usable recorded
+    setStatus(micLoop ? 'heard nothing - listening again&hellip;' : '');
+    if (micLoop) setTimeout(rearmMic, 800);
+    return;
+  }
+  setStatus('<span class="spinner"></span> transcribing&hellip;');
+  try {
+    const fd = new FormData();
+    fd.append('audio', blob, 'clip.webm');
+    const res = await fetch('/transcribe', { method: 'POST', body: fd });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || res.statusText);
+    const text = (data.text || '').trim();
+    if (!text) {
+      setStatus(micLoop ? 'heard nothing usable - listening again&hellip;'
+                        : '<span class="error">Heard nothing usable - try again.</span>');
+      if (micLoop) setTimeout(rearmMic, 800);
+      return;
+    }
+    // Voice commands act immediately - no review window.
+    if (handsFreeOn() && voiceCommand(text)) { setStatus(''); return; }
+    // Put the transcript in the target box for review.
+    const el = document.getElementById(recTarget);
+    el.value = text;
+    el.focus();
+    if (handsFreeOn()) {
+      scheduleAutoSubmit(recTarget);   // direct, guaranteed submission
+    } else {
+      setStatus('review the transcript, then press Ask');
+    }
+  } catch (err) {
+    console.error('transcribe error:', err);
+    setStatus('<span class="error">' + err.message + '</span>');
+    if (micLoop) { speak('Transcription failed. Listening again.'); }
+  }
+}
+
+// Hands-free submission is scheduled explicitly here (not left to the
+// watcher): a visible countdown, cancelled if the user edits the box.
+function scheduleAutoSubmit(targetId) {
   clearTimeout(hfTimer);
-  const text = document.getElementById('modelInput').value.trim();
-  if (!text) return;
-  hfTimer = setTimeout(setModel, AUTO_SUBMIT_DELAY_MS);
-});
+  const submit = targetId === 'modelInput' ? setModel : ask;
+  const secs = AUTO_SUBMIT_DELAY_MS / 1000;
+  setStatus('submitting in ' + secs + 's&hellip; (edit the box to cancel)');
+  hfTimer = setTimeout(() => { hfTimer = null; submit(); }, AUTO_SUBMIT_DELAY_MS);
+}
+
+// Editing the box cancels a pending auto-submit.
+for (const id of ['question', 'modelInput']) {
+  document.getElementById(id).addEventListener('input', () => {
+    if (hfTimer) { clearTimeout(hfTimer); hfTimer = null; setStatus('auto-submit cancelled - press Ask when ready'); }
+  });
+}
+
+function rearmMic() {
+  if (!micLoop || !handsFreeOn() || isRecording() || speaking) return;
+  // pick the visible input: model gate after "change model", else the question box
+  const gateVisible = document.getElementById('modelGate').offsetParent !== null;
+  startRecording(gateVisible ? 'modelInput' : 'question');
+}
 
 // ---------- voice commands & speech output ----------
 
@@ -217,22 +430,48 @@ function voiceCommand(text) {
   }
   if (t === 'stop' || t === 'stop talking' || t === 'quiet') {
     stopSpeaking();
+    if (micLoop) rearmMic();
     return true;
   }
   return false;
 }
 
+// Chrome's speechSynthesis silently dies on utterances longer than ~15 s,
+// so speak in sentence-sized chunks and only re-arm the mic after the last
+// chunk finishes (or errors). `speaking` guards against the mic recording
+// the TTS voice.
 function speak(text) {
-  if (!handsFreeOn() || !window.speechSynthesis) return;
+  if (!handsFreeOn() || !window.speechSynthesis) { if (micLoop) rearmMic(); return; }
   stopSpeaking();
-  // strip citation brackets and markdown-ish noise for listening
   const clean = text.replace(/\[[^\]]*\]/g, '').replace(/[*_#]/g, '');
-  const u = new SpeechSynthesisUtterance(clean);
-  u.rate = 1.0;
-  window.speechSynthesis.speak(u);
+  const chunks = clean.match(/[^.!?\n]+[.!?\n]*/g) || [clean];
+  // merge tiny fragments so we don't fire hundreds of utterances
+  const merged = [];
+  let cur = '';
+  for (const c of chunks) {
+    if ((cur + c).length > 180 && cur) { merged.push(cur); cur = c; }
+    else cur += c;
+  }
+  if (cur.trim()) merged.push(cur);
+  speaking = true;
+  merged.forEach((part, i) => {
+    const u = new SpeechSynthesisUtterance(part.trim());
+    u.rate = 1.0;
+    if (i === merged.length - 1) {
+      u.onend = onSpeechDone;
+      u.onerror = onSpeechDone;
+    }
+    window.speechSynthesis.speak(u);
+  });
+}
+
+function onSpeechDone() {
+  speaking = false;
+  if (micLoop) setTimeout(rearmMic, 300);  // small gap so TTS tail isn't recorded
 }
 
 function stopSpeaking() {
+  speaking = false;
   if (window.speechSynthesis) window.speechSynthesis.cancel();
 }
 
@@ -243,6 +482,7 @@ async function ask() {
   const q = qEl.value.trim();
   if (!q || asking) return;
   clearTimeout(hfTimer);
+  hfTimer = null;
 
   if (handsFreeOn() && voiceCommand(q)) {
     qEl.value = '';
@@ -286,7 +526,7 @@ async function ask() {
       const spoken = (data.has_warning
         ? 'Warning. The referenced manual content contains warning or caution notices. '
         : '') + data.answer;
-      speak(spoken);
+      speak(spoken);   // mic re-arms via onSpeechDone
     }
   } catch (err) {
     status.innerHTML = '<span class="error">' + err.message + '</span>';
@@ -312,6 +552,9 @@ applyHandsFreeUI();
 const saved = store.getItem('prop_model');
 if (saved) showQA(saved);
 else if (handsFreeOn()) document.getElementById('modelInput').focus();
+// Note: even if hands-free was left on from a previous visit, we do NOT
+// auto-record on page load - browsers require a user gesture first. The
+// first click on the toggle or mic starts the loop.
 </script>
 </body>
 </html>

@@ -31,6 +31,12 @@ client = ollama.Client(host=OLLAMA_URL)
 EMBED_MODEL = os.getenv('EMBED_MODEL', 'nomic-embed-text')
 EMBED_DIM = int(os.getenv('EMBED_DIM', '768'))
 
+# PDF extraction backend: 'pymupdf' (default, fast) or 'docling' (ML-based
+# layout + real table-structure recognition + OCR). Docling is opt-in so the
+# stable path never depends on docling/torch being installed:
+#   $env:PDF_BACKEND = "docling"   # PowerShell
+PDF_BACKEND = os.getenv('PDF_BACKEND', 'pymupdf')
+
 # Smaller chunks than before: technician queries are specific ("torque for
 # hub bolts"), and tighter chunks embed more distinctly.
 CHUNK_SIZE = 512
@@ -84,6 +90,12 @@ _HEADER_PATTERNS = [
 _PAGE_LABEL_RE = re.compile(r'^Page\s+([\w.-]+)\s*$')
 _PAGE_REV_RE = re.compile(r'^Rev\.\s*(\d+\s+\w{3}/\d{2})\s*$')
 _DOT_LEADER_RE = re.compile(r'\.{5,}')
+
+# Inline variants: Docling packs the printed label + revision onto one
+# page_footer line ("Page 5-20 Rev. 55 Aug/24"), so the line-anchored
+# patterns above won't match. Used only by the Docling backend.
+_PAGE_LABEL_INLINE = re.compile(r'Page\s+([\w.-]+)')
+_PAGE_REV_INLINE = re.compile(r'Rev\.\s*(\d+\s+\w{3}/\d{2})')
 
 # Propeller model designations: concrete ("HC-C2YF-1B(L)") and generic
 # placeholder forms ("( )HC-( )2Y( )-1( )").
@@ -199,6 +211,141 @@ def _extract_models(text: str) -> list[str]:
     return sorted({re.sub(r'\s+', '', m) for m in _MODEL_RE.findall(text)})
 
 
+def _make_chunk(text, section, page_label, pdf_pages, revisions,
+                manual_revision, content_type=None) -> dict:
+    """Build one chunk dict in the schema ingest.py consumes. Shared by the
+    text-packing path and the Docling table path so the schema stays identical
+    across both backends."""
+    return {
+        'text': text,
+        'section': section,
+        'content_type': content_type or _content_type(section),
+        'page_label': page_label,
+        'pdf_pages': pdf_pages,
+        'page_revisions': revisions,
+        'models': _extract_models(text),
+        'refs': sorted(set(_REF_RE.findall(text))),
+        'tools': sorted(set(_TOOL_RE.findall(text))),
+        'consumables': sorted(set(_CONSUMABLE_RE.findall(text))),
+        'has_warning': bool(_WARN_RE.search(text)),
+        'manual_revision': manual_revision,
+        'doc_type': 'manual',
+    }
+
+
+def _extract_pymupdf(doc, section_map):
+    """Original PyMuPDF extraction. Returns
+    (per_section, label_to_pdf, label_to_rev, table_chunks); tables are inlined
+    as text on this path, so table_chunks is always empty.
+
+    per_section maps section -> list of (paragraph, page_label, pdf_page)."""
+    per_section: dict[str, list[tuple[str, str, int]]] = {}
+    label_to_pdf: dict[str, int] = {}
+    label_to_rev: dict[str, str | None] = {}
+    for page_idx in range(len(doc)):
+        section = _section_for_page(section_map, page_idx)
+        if section in SKIP_SECTIONS:
+            continue
+        cleaned, label, rev = _clean_page(doc[page_idx].get_text())
+        if _is_boilerplate_page(cleaned):
+            continue
+        label = label or str(page_idx + 1)
+        label_to_pdf.setdefault(label, page_idx + 1)
+        label_to_rev.setdefault(label, rev)
+        for para in _split_paragraphs(cleaned):
+            per_section.setdefault(section, []).append((para, label, page_idx + 1))
+    return per_section, label_to_pdf, label_to_rev, []
+
+
+def _docling_convert(path: str):
+    """Run Docling on a PDF and return the parsed DoclingDocument. The heavy
+    imports are deferred so the PyMuPDF path never needs docling/torch."""
+    from docling.document_converter import DocumentConverter, PdfFormatOption
+    from docling.datamodel.base_models import InputFormat
+    from docling.datamodel.pipeline_options import PdfPipelineOptions
+
+    opts = PdfPipelineOptions()
+    opts.do_ocr = os.getenv('DOCLING_OCR', '1') == '1'          # OCR scanned pages
+    opts.do_table_structure = True                              # the headline win
+    opts.table_structure_options.do_cell_matching = True        # map cells to PDF text
+    converter = DocumentConverter(
+        format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=opts)})
+    return converter.convert(path).document
+
+
+def _docling_to_sections(dl, section_map, manual_revision):
+    """Turn a DoclingDocument into the same shape as _extract_pymupdf:
+    (per_section, label_to_pdf, label_to_rev, table_chunks).
+
+    Body text is grouped per page for the normal packing path; each table is
+    emitted as its own standalone chunk so its reconstructed structure is never
+    sentence-split. Kept separate from _docling_convert so it can be unit-tested
+    with a fake document (no docling/torch install needed)."""
+    body: dict[int, list[str]] = {}
+    furniture: dict[int, list[str]] = {}
+    tables: dict[int, list[str]] = {}
+
+    for it in getattr(dl, 'texts', []):
+        prov = getattr(it, 'prov', None)
+        if not prov:
+            continue
+        pg = prov[0].page_no                       # 1-based physical PDF page
+        lab = getattr(getattr(it, 'label', ''), 'value', str(getattr(it, 'label', '')))
+        txt = (getattr(it, 'text', '') or '').strip()
+        if not txt:
+            continue
+        # Docling classifies page furniture; route it aside so the label/rev can
+        # still be parsed but it never pollutes the body text.
+        target = furniture if ('header' in lab or 'footer' in lab) else body
+        target.setdefault(pg, []).append(txt)
+
+    for tb in getattr(dl, 'tables', []):
+        prov = getattr(tb, 'prov', None)
+        if not prov:
+            continue
+        try:
+            md = tb.export_to_markdown(dl)
+        except TypeError:                          # older docling: no doc arg
+            md = tb.export_to_markdown()
+        tables.setdefault(prov[0].page_no, []).append(md)
+
+    per_section: dict[str, list[tuple[str, str, int]]] = {}
+    label_to_pdf: dict[str, int] = {}
+    label_to_rev: dict[str, str | None] = {}
+    table_chunks: list[dict] = []
+
+    for pg in sorted(set(body) | set(tables) | set(furniture)):
+        section = _section_for_page(section_map, pg - 1)
+        if section in SKIP_SECTIONS:
+            continue
+        furn = '\n'.join(furniture.get(pg, []))
+        lm = _PAGE_LABEL_INLINE.search(furn)
+        rm = _PAGE_REV_INLINE.search(furn)
+        label = lm.group(1) if lm else str(pg)
+        rev = rm.group(1) if rm else None
+        label_to_pdf.setdefault(label, pg)
+        label_to_rev.setdefault(label, rev)
+
+        text = '\n\n'.join(body.get(pg, [])).strip()
+        if text and not _is_boilerplate_page(text):
+            for para in _split_paragraphs(text):
+                per_section.setdefault(section, []).append((para, label, pg))
+
+        revisions = sorted({rev} - {None})
+        for md in tables.get(pg, []):
+            table_chunks.append(_make_chunk(
+                f'[{section} | Page {label}]\n{md}', section, label,
+                (pg, pg), revisions, manual_revision, content_type='table'))
+
+    return per_section, label_to_pdf, label_to_rev, table_chunks
+
+
+def _extract_docling(path, section_map, manual_revision):
+    """Docling extraction. Same return shape as _extract_pymupdf, plus real
+    table chunks."""
+    return _docling_to_sections(_docling_convert(path), section_map, manual_revision)
+
+
 def load_and_chunk_pdf(path: str) -> list[dict]:
     """Chunk a manual into metadata-carrying dicts:
 
@@ -217,11 +364,16 @@ def load_and_chunk_pdf(path: str) -> list[dict]:
         'has_warning':     True if the chunk contains WARNING/CAUTION text,
         'manual_revision': manual-level revision from the cover, e.g. '55',
     }
+
+    Extraction backend is selected by PDF_BACKEND ('pymupdf' | 'docling').
+    Section assignment and the manual revision always come from the PDF's TOC
+    bookmarks via fitz (authoritative); Docling only replaces text/table
+    extraction.
     """
     doc = fitz.open(path)
     section_map = _build_section_map(doc)
 
-    # Manual-level revision from the cover pages.
+    # Manual-level revision from the cover pages (fitz, both backends).
     manual_revision = None
     for i in range(min(5, len(doc))):
         m = _MANUAL_REV_RE.search(doc[i].get_text())
@@ -229,22 +381,12 @@ def load_and_chunk_pdf(path: str) -> list[dict]:
             manual_revision = m.group(1)
             break
 
-    # section -> list of (paragraph, page_label, pdf_page)
-    per_section: dict[str, list[tuple[str, str, int]]] = {}
-    label_to_pdf: dict[str, int] = {}
-    label_to_rev: dict[str, str | None] = {}
-    for page_idx in range(len(doc)):
-        section = _section_for_page(section_map, page_idx)
-        if section in SKIP_SECTIONS:
-            continue
-        cleaned, label, rev = _clean_page(doc[page_idx].get_text())
-        if _is_boilerplate_page(cleaned):
-            continue
-        label = label or str(page_idx + 1)
-        label_to_pdf.setdefault(label, page_idx + 1)
-        label_to_rev.setdefault(label, rev)
-        for para in _split_paragraphs(cleaned):
-            per_section.setdefault(section, []).append((para, label, page_idx + 1))
+    if PDF_BACKEND == 'docling':
+        per_section, label_to_pdf, label_to_rev, table_chunks = \
+            _extract_docling(path, section_map, manual_revision)
+    else:
+        per_section, label_to_pdf, label_to_rev, table_chunks = \
+            _extract_pymupdf(doc, section_map)
 
     chunks: list[dict] = []
     for section, paras in per_section.items():
@@ -253,21 +395,13 @@ def load_and_chunk_pdf(path: str) -> list[dict]:
             page_start, page_end = pages[0], pages[-1]
             page_label = page_start if page_start == page_end else f'{page_start} to {page_end}'
             revisions = sorted({label_to_rev[p] for p in pages if label_to_rev.get(p)})
-            chunks.append({
-                'text': f'[{section} | Page {page_label}]\n{text}',
-                'section': section,
-                'content_type': _content_type(section),
-                'page_label': page_label,
-                'pdf_pages': (label_to_pdf[page_start], label_to_pdf[page_end]),
-                'page_revisions': revisions,
-                'models': _extract_models(text),
-                'refs': sorted(set(_REF_RE.findall(text))),
-                'tools': sorted(set(_TOOL_RE.findall(text))),
-                'consumables': sorted(set(_CONSUMABLE_RE.findall(text))),
-                'has_warning': bool(_WARN_RE.search(text)),
-                'manual_revision': manual_revision,
-                'doc_type': 'manual',
-            })
+            chunks.append(_make_chunk(
+                f'[{section} | Page {page_label}]\n{text}', section, page_label,
+                (label_to_pdf[page_start], label_to_pdf[page_end]), revisions,
+                manual_revision))
+
+    # Docling tables are appended as standalone, intact chunks (empty for pymupdf).
+    chunks.extend(table_chunks)
     return chunks
 
 
